@@ -1,275 +1,95 @@
-# --------------------------------
-# YouTube authorized video downloader
-# --------------------------------
+import os
+import shutil
+import tempfile
+from pathlib import Path
 
-def download_authorized_short(url: str, output_dir: str, job_id: str):
-    ydl_opts = {
-        "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-        "outtmpl": os.path.join(output_dir, f"{job_id}.%(ext)s"),
-        "merge_output_format": "mp4",
-        "noplaylist": True,
-        "restrictfilenames": True,
-        "verbose": True
-    }
+import cloudinary
+import cloudinary.uploader
+import yt_dlp
+from fastapi import FastAPI, HTTPException, Query
+from starlette.concurrency import run_in_threadpool
 
-    if os.path.exists(YOUTUBE_COOKIES_PATH):
-        ydl_opts["cookiefile"] = YOUTUBE_COOKIES_PATH
+app = FastAPI(title="Simple Shorts to Cloudinary API")
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-
-    files = [
-        path for path in Path(output_dir).iterdir()
-        if path.is_file() and not path.name.endswith((".part", ".ytdl"))
-    ]
-
-    if not files:
-        raise RuntimeError("Downloaded video file not found")
-
-    video_path = str(files[0])
-
-    return {
-        "file_path": video_path,
-        "title": info.get("title"),
-        "source_id": info.get("id")
-    }
+# Cloudinary कॉन्फ़िगरेशन (Environment Variables से लेगा)
+cloudinary.config(
+    cloud_name=os.getenv("CLOUDINARY_CLOUD_NAME"),
+    api_key=os.getenv("CLOUDINARY_API_KEY"),
+    api_secret=os.getenv("CLOUDINARY_API_SECRET"),
+    secure=True,
+)
 
 
-# --------------------------------
-# Background Tasks
-# --------------------------------
+def download_and_upload(url: str) -> dict:
+    # 1. Cloudinary क्रेडेंशियल जाँचें
+    if not all([
+        os.getenv("CLOUDINARY_CLOUD_NAME"),
+        os.getenv("CLOUDINARY_API_KEY"),
+        os.getenv("CLOUDINARY_API_SECRET"),
+    ]):
+        raise RuntimeError("Cloudinary credentials are not set in environment variables.")
 
-async def process_import_job(job_id: str, url: str):
-    temp_dir = tempfile.mkdtemp(prefix=f"short_{job_id}_")
+    temp_dir = tempfile.mkdtemp(prefix="short_")
 
     try:
-        jobs[job_id]["status"] = "downloading"
+        # 2. YouTube Short डाउनलोड करें
+        ydl_opts = {
+            "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+            "outtmpl": os.path.join(temp_dir, "%(id)s.%(ext)s"),
+            "merge_output_format": "mp4",
+            "noplaylist": True,
+            "restrictfilenames": True,
+        }
 
-        download_result = await run_in_threadpool(
-            download_authorized_short,
-            url,
-            temp_dir,
-            job_id
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+
+        files = [
+            f for f in Path(temp_dir).iterdir()
+            if f.is_file() and not f.name.endswith((".part", ".ytdl"))
+        ]
+        if not files:
+            raise RuntimeError("Downloaded video file not found.")
+
+        video_path = str(files[0])
+
+        # 3. Cloudinary पर अपलोड करें
+        upload_result = cloudinary.uploader.upload_large(
+            video_path,
+            resource_type="video",
+            folder="youtube_shorts",
+            chunk_size=6_000_000,
         )
 
-        jobs[job_id].update({
-            "status": "uploading",
-            "title": download_result["title"],
-            "source_id": download_result["source_id"]
-        })
-
-        upload_result = await run_in_threadpool(
-            upload_to_cloudinary,
-            download_result["file_path"],
-            job_id
-        )
-
-        jobs[job_id].update({
-            "status": "completed",
-            **upload_result
-        })
-
-        await send_callback({
-            "job_id": job_id,
-            "status": "completed",
-            "title": download_result["title"],
-            **upload_result
-        })
-
-    except Exception as error:
-        error_msg = str(error)
-        print(f"Job {job_id} failed:\n{traceback.format_exc()}")
-
-        jobs[job_id].update({
-            "status": "failed",
-            "error": error_msg
-        })
-
-        await send_callback({
-            "job_id": job_id,
-            "status": "failed",
-            "error": error_msg
-        })
+        return {
+            "success": True,
+            "title": info.get("title"),
+            "video_id": info.get("id"),
+            "video_url": upload_result["secure_url"],
+            "public_id": upload_result["public_id"],
+            "duration": upload_result.get("duration"),
+        }
 
     finally:
+        # 4. सर्वर से टेम्परेरी फ़ाइल तुरंत डिलीट करें
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-async def process_local_upload_job(job_id: str, temp_dir: str, file_path: str, filename: str):
-    try:
-        jobs[job_id]["status"] = "uploading"
-
-        upload_result = await run_in_threadpool(
-            upload_to_cloudinary,
-            file_path,
-            job_id
-        )
-
-        jobs[job_id].update({
-            "status": "completed",
-            "title": filename,
-            **upload_result
-        })
-
-        await send_callback({
-            "job_id": job_id,
-            "status": "completed",
-            "title": filename,
-            **upload_result
-        })
-
-    except Exception as error:
-        error_msg = str(error)
-        print(f"Upload job {job_id} failed:\n{traceback.format_exc()}")
-
-        jobs[job_id].update({
-            "status": "failed",
-            "error": error_msg
-        })
-
-        await send_callback({
-            "job_id": job_id,
-            "status": "failed",
-            "error": error_msg
-        })
-
-    finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
-
-
-# --------------------------------
-# API Endpoints
-# --------------------------------
-
+# होम रूट: सर्वर स्टेटस चेक करने के लिए
 @app.get("/")
 def home():
     return {
-        "success": True,
-        "service": "Python Video Processing API",
-        "version": "2.2.0",
         "status": "running",
-        "ffmpeg_available": shutil.which("ffmpeg") is not None,
-        "deno_available": shutil.which("deno") is not None
+        "message": "Shorts to Cloudinary API is live!",
+        "ffmpeg_installed": shutil.which("ffmpeg") is not None,
     }
 
 
-@app.get("/health")
-def health():
-    return {"status": "healthy"}
-
-
-@app.get("/api/jobs/{job_id}")
-def get_job_status(job_id: str, authorization: Optional[str] = Header(None)):
-    verify_authorization_header(authorization)
-    validate_job_id(job_id)
-
-    if job_id not in jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
-
-    return jobs[job_id]
-
-
-@app.post("/api/import-short", status_code=202)
-async def import_short(
-    background_tasks: BackgroundTasks,
-    url: str = Form(...),
-    rights_confirmed: bool = Form(False),
-    job_id: Optional[str] = Form(None),
-    authorization: Optional[str] = Header(None)
-):
-    verify_authorization_header(authorization)
-
-    if not rights_confirmed:
-        raise HTTPException(
-            status_code=400,
-            detail="Confirm that you own or have permission to use this video"
-        )
-
-    validate_youtube_url(url)
-
-    job_id = job_id or str(uuid.uuid4())
-    validate_job_id(job_id)
-
-    if job_id in jobs:
-        raise HTTPException(
-            status_code=409,
-            detail="Job ID already exists"
-        )
-
-    jobs[job_id] = {
-        "job_id": job_id,
-        "status": "queued",
-        "source_url": url,
-        "video_url": None
-    }
-
-    background_tasks.add_task(process_import_job, job_id, url)
-
-    return {
-        "success": True,
-        "job_id": job_id,
-        "status": "queued",
-        "message": "Authorized video import started"
-    }
-
-
-@app.post("/api/process", status_code=202)
-async def process_request(
-    background_tasks: BackgroundTasks,
-    file: UploadFile = File(...),
-    job_id: Optional[str] = Form(None),
-    authorization: Optional[str] = Header(None)
-):
-    verify_authorization_header(authorization)
-
-    job_id = job_id or str(uuid.uuid4())
-    validate_job_id(job_id)
-
-    if job_id in jobs:
-        raise HTTPException(
-            status_code=409,
-            detail="Job ID already exists"
-        )
-
-    temp_dir = tempfile.mkdtemp(prefix=f"upload_{job_id}_")
-    safe_filename = os.path.basename(file.filename or f"{job_id}.mp4")
-    file_path = os.path.join(temp_dir, safe_filename)
-
+# डाउनलोड और अपलोड रूट: JSON में Cloudinary लिंक वापस करेगा
+@app.get("/download")
+async def download_short(url: str = Query(..., description="YouTube Shorts URL")):
     try:
-        total_size = 0
-        with open(file_path, "wb") as buffer:
-            while True:
-                chunk = await file.read(1024 * 1024)
-                if not chunk:
-                    break
-                total_size += len(chunk)
-                if total_size > MAX_FILE_SIZE:
-                    raise HTTPException(
-                        status_code=413,
-                        detail="File exceeds 500MB limit"
-                    )
-                buffer.write(chunk)
-    except Exception:
-        shutil.rmtree(temp_dir, ignore_errors=True)
-        raise
-
-    jobs[job_id] = {
-        "job_id": job_id,
-        "status": "queued",
-        "video_url": None
-    }
-
-    background_tasks.add_task(
-        process_local_upload_job,
-        job_id,
-        temp_dir,
-        file_path,
-        safe_filename
-    )
-
-    return {
-        "success": True,
-        "job_id": job_id,
-        "status": "queued",
-        "message": "Video upload started"
-    }
+        result = await run_in_threadpool(download_and_upload, url)
+        return result
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
