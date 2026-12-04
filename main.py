@@ -1,9 +1,9 @@
-
 import os
 import re
 import uuid
 import shutil
 import tempfile
+import traceback
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -21,14 +21,13 @@ from fastapi import (
     HTTPException,
     BackgroundTasks
 )
-
 from starlette.concurrency import run_in_threadpool
 
 
 app = FastAPI(
     title="Python Video Processing API",
     description="Imports authorized Shorts, uploads videos to Cloudinary",
-    version="2.0.0"
+    version="2.1.0"
 )
 
 
@@ -39,10 +38,11 @@ app = FastAPI(
 API_TOKEN = os.getenv("PYTHON_API_TOKEN")
 NODE_CALLBACK_URL = os.getenv("NODE_CALLBACK_URL")
 NODE_CALLBACK_SECRET = os.getenv("NODE_CALLBACK_SECRET")
+YOUTUBE_COOKIES_PATH = os.getenv("YOUTUBE_COOKIES_PATH", "cookies.txt")
 
 MAX_FILE_SIZE = 500 * 1024 * 1024
 
-# Initial in-memory job tracking
+# In-memory job tracking
 jobs = {}
 
 
@@ -62,14 +62,18 @@ cloudinary.config(
 # Authentication and validation
 # --------------------------------
 
-def verify_token(token):
-
+def verify_authorization_header(authorization: str | None):
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(
+            status_code=401,
+            detail="Bearer token required"
+        )
+    token = authorization[7:]
     if not API_TOKEN:
         raise HTTPException(
             status_code=503,
             detail="API authentication is not configured"
         )
-
     if token != API_TOKEN:
         raise HTTPException(
             status_code=401,
@@ -77,8 +81,7 @@ def verify_token(token):
         )
 
 
-def validate_job_id(job_id):
-
+def validate_job_id(job_id: str):
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", job_id):
         raise HTTPException(
             status_code=400,
@@ -86,8 +89,7 @@ def validate_job_id(job_id):
         )
 
 
-def validate_youtube_url(url):
-
+def validate_youtube_url(url: str):
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
 
@@ -110,18 +112,18 @@ def validate_youtube_url(url):
 
 @app.get("/")
 def home():
-
     return {
         "success": True,
         "service": "Python Video Processing API",
-        "version": "2.0.0",
-        "status": "running"
+        "version": "2.1.0",
+        "status": "running",
+        "ffmpeg_available": shutil.which("ffmpeg") is not None,
+        "deno_available": shutil.which("deno") is not None
     }
 
 
 @app.get("/health")
 def health():
-
     return {"status": "healthy"}
 
 
@@ -129,15 +131,14 @@ def health():
 # Cloudinary upload
 # --------------------------------
 
-def upload_to_cloudinary(file_path, job_id):
-
+def upload_to_cloudinary(file_path: str, job_id: str):
     result = cloudinary.uploader.upload_large(
         file_path,
         resource_type="video",
         folder="generated_videos",
         public_id=job_id,
         chunk_size=6_000_000,
-        overwrite=False
+        overwrite=True
     )
 
     return {
@@ -152,32 +153,26 @@ def upload_to_cloudinary(file_path, job_id):
 # Notify Node.js
 # --------------------------------
 
-async def notify_node(payload):
-
+async def notify_node(payload: dict):
     if not NODE_CALLBACK_URL:
         return
 
     headers = {}
-
     if NODE_CALLBACK_SECRET:
         headers["X-Callback-Secret"] = NODE_CALLBACK_SECRET
 
     async with httpx.AsyncClient(timeout=30) as client:
-
         response = await client.post(
             NODE_CALLBACK_URL,
             json=payload,
             headers=headers
         )
-
         response.raise_for_status()
 
 
-async def send_callback(payload):
-
+async def send_callback(payload: dict):
     try:
         await notify_node(payload)
-
     except Exception as error:
         print("Node callback failed:", error)
 
@@ -186,38 +181,27 @@ async def send_callback(payload):
 # YouTube authorized video downloader
 # --------------------------------
 
-def download_authorized_short(url, output_dir, job_id):
-
+def download_authorized_short(url: str, output_dir: str, job_id: str):
     ydl_opts = {
-        "format": (
-            "bestvideo[ext=mp4]+bestaudio[ext=m4a]"
-            "/best[ext=mp4]/best"
-        ),
-
-        "outtmpl": os.path.join(
-            output_dir,
-            job_id + ".%(ext)s"
-        ),
-
+        "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+        "outtmpl": os.path.join(output_dir, f"{job_id}.%(ext)s"),
         "merge_output_format": "mp4",
         "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
-        "restrictfilenames": True
+        "restrictfilenames": True,
+        "verbose": True
     }
 
+    # यदि सर्वर पर cookies.txt मौजूद है तो उसका उपयोग करें
+    if os.path.exists(YOUTUBE_COOKIES_PATH):
+        ydl_opts["cookiefile"] = YOUTUBE_COOKIES_PATH
+
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=True)
 
-        info = ydl.extract_info(
-            url,
-            download=True
-        )
-
-    # Locate the completed downloaded file
+    # डाउनलोड हुई फ़ाइल खोजें
     files = [
         path for path in Path(output_dir).iterdir()
-        if path.is_file()
-        and not path.name.endswith((".part", ".ytdl"))
+        if path.is_file() and not path.name.endswith((".part", ".ytdl"))
     ]
 
     if not files:
@@ -233,17 +217,13 @@ def download_authorized_short(url, output_dir, job_id):
 
 
 # --------------------------------
-# Background: import YouTube Short
+# Background Tasks
 # --------------------------------
 
-async def process_import_job(job_id, url):
-
-    temp_dir = tempfile.mkdtemp(
-        prefix="short_" + job_id + "_"
-    )
+async def process_import_job(job_id: str, url: str):
+    temp_dir = tempfile.mkdtemp(prefix=f"short_{job_id}_")
 
     try:
-
         jobs[job_id]["status"] = "downloading"
 
         download_result = await run_in_threadpool(
@@ -278,29 +258,80 @@ async def process_import_job(job_id, url):
         })
 
     except Exception as error:
+        error_msg = str(error)
+        print(f"Job {job_id} failed:\n{traceback.format_exc()}")
 
         jobs[job_id].update({
             "status": "failed",
-            "error": str(error)
+            "error": error_msg
         })
 
         await send_callback({
             "job_id": job_id,
             "status": "failed",
-            "error": str(error)
+            "error": error_msg
         })
 
     finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
-        shutil.rmtree(
-            temp_dir,
-            ignore_errors=True
+
+async def process_local_upload_job(job_id: str, temp_dir: str, file_path: str, filename: str):
+    try:
+        jobs[job_id]["status"] = "uploading"
+
+        upload_result = await run_in_threadpool(
+            upload_to_cloudinary,
+            file_path,
+            job_id
         )
 
+        jobs[job_id].update({
+            "status": "completed",
+            "title": filename,
+            **upload_result
+        })
+
+        await send_callback({
+            "job_id": job_id,
+            "status": "completed",
+            "title": filename,
+            **upload_result
+        })
+
+    except Exception as error:
+        error_msg = str(error)
+        print(f"Upload job {job_id} failed:\n{traceback.format_exc()}")
+
+        jobs[job_id].update({
+            "status": "failed",
+            "error": error_msg
+        })
+
+        await send_callback({
+            "job_id": job_id,
+            "status": "failed",
+            "error": error_msg
+        })
+
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
 
 # --------------------------------
-# NEW API: Import YouTube Short
+# API Endpoints
 # --------------------------------
+
+@app.get("/api/jobs/{job_id}")
+def get_job_status(job_id: str, authorization: str = Header(None)):
+    verify_authorization_header(authorization)
+    validate_job_id(job_id)
+
+    if job_id not in jobs:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    return jobs[job_id]
+
 
 @app.post("/api/import-short", status_code=202)
 async def import_short(
@@ -310,17 +341,8 @@ async def import_short(
     job_id: str = Form(None),
     authorization: str = Header(None)
 ):
+    verify_authorization_header(authorization)
 
-    # Authentication
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(
-            status_code=401,
-            detail="Bearer token required"
-        )
-
-    verify_token(authorization[7:])
-
-    # Require confirmation of download rights
     if not rights_confirmed:
         raise HTTPException(
             status_code=400,
@@ -330,7 +352,6 @@ async def import_short(
     validate_youtube_url(url)
 
     job_id = job_id or str(uuid.uuid4())
-
     validate_job_id(job_id)
 
     if job_id in jobs:
@@ -346,11 +367,7 @@ async def import_short(
         "video_url": None
     }
 
-    background_tasks.add_task(
-        process_import_job,
-        job_id,
-        url
-    )
+    background_tasks.add_task(process_import_job, job_id, url)
 
     return {
         "success": True,
@@ -360,10 +377,6 @@ async def import_short(
     }
 
 
-# --------------------------------
-# Existing API: Upload local video
-# --------------------------------
-
 @app.post("/api/process", status_code=202)
 async def process_request(
     background_tasks: BackgroundTasks,
@@ -371,23 +384,9 @@ async def process_request(
     job_id: str = Form(None),
     authorization: str = Header(None)
 ):
-
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(
-            status_code=401,
-            detail="Bearer token required"
-        )
-
-    verify_token(authorization[7:])
-
-    if not file.content_type or not file.content_type.startswith("video/"):
-        raise HTTPException(
-            status_code=400,
-            detail="Only video files are accepted"
-        )
+    verify_authorization_header(authorization)
 
     job_id = job_id or str(uuid.uuid4())
-
     validate_job_id(job_id)
 
     if job_id in jobs:
@@ -396,136 +395,8 @@ async def process_request(
             detail="Job ID already exists"
         )
 
-    temp_path = None
+    temp_dir = tempfile.mkdtemp(prefix=f"upload_{job_id}_")
+    safe_filename = os.path.basename(file.filename or f"{job_id}.mp4")
+    file_path = os.path.join(temp_dir, safe_filename)
 
     try:
-
-        with tempfile.NamedTemporaryFile(
-            suffix=".mp4",
-            delete=False
-        ) as temp_file:
-
-            temp_path = temp_file.name
-            total_size = 0
-
-            while True:
-
-                chunk = await file.read(1024 * 1024)
-
-                if not chunk:
-                    break
-
-                total_size += len(chunk)
-
-                if total_size > MAX_FILE_SIZE:
-                    raise HTTPException(
-                        status_code=413,
-                        detail="Maximum video size is 500 MB"
-                    )
-
-                temp_file.write(chunk)
-
-        if total_size == 0:
-            raise HTTPException(
-                status_code=400,
-                detail="Empty video file"
-            )
-
-        jobs[job_id] = {
-            "job_id": job_id,
-            "status": "processing",
-            "video_url": None
-        }
-
-        background_tasks.add_task(
-            process_uploaded_video,
-            job_id,
-            temp_path
-        )
-
-        temp_path = None
-
-        return {
-            "success": True,
-            "job_id": job_id,
-            "status": "processing",
-            "message": "Video upload processing started"
-        }
-
-    finally:
-
-        await file.close()
-
-        if temp_path and os.path.exists(temp_path):
-            os.remove(temp_path)
-
-
-async def process_uploaded_video(job_id, file_path):
-
-    try:
-
-        jobs[job_id]["status"] = "uploading"
-
-        result = await run_in_threadpool(
-            upload_to_cloudinary,
-            file_path,
-            job_id
-        )
-
-        jobs[job_id].update({
-            "status": "completed",
-            **result
-        })
-
-        await send_callback({
-            "job_id": job_id,
-            "status": "completed",
-            **result
-        })
-
-    except Exception as error:
-
-        jobs[job_id].update({
-            "status": "failed",
-            "error": str(error)
-        })
-
-        await send_callback({
-            "job_id": job_id,
-            "status": "failed",
-            "error": str(error)
-        })
-
-    finally:
-
-        if os.path.exists(file_path):
-            os.remove(file_path)
-
-
-# --------------------------------
-# Existing API: Job status
-# --------------------------------
-
-@app.get("/api/status/{job_id}")
-def get_status(
-    job_id: str,
-    authorization: str = Header(None)
-):
-
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(
-            status_code=401,
-            detail="Bearer token required"
-        )
-
-    verify_token(authorization[7:])
-
-    job = jobs.get(job_id)
-
-    if not job:
-        raise HTTPException(
-            status_code=404,
-            detail="Job not found"
-        )
-
-    return job
