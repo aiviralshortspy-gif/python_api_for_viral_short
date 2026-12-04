@@ -3,4 +3,4 @@ uvicorn[standard]
 python-multipart
 cloudinary
 httpx
-yt-dlp
+yt-dlp[default]
