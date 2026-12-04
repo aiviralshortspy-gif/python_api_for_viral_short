@@ -12,7 +12,6 @@ from starlette.concurrency import run_in_threadpool
 
 app = FastAPI(title="Simple Shorts to Cloudinary API")
 
-# Cloudinary कॉन्फ़िगरेशन (Render Environment Variables से लेगा)
 cloudinary.config(
     cloud_name=os.getenv("CLOUDINARY_CLOUD_NAME"),
     api_key=os.getenv("CLOUDINARY_API_KEY"),
@@ -22,9 +21,9 @@ cloudinary.config(
 
 
 def get_cookies_file() -> Optional[str]:
-    """Render की Secret File या लोकल cookies.txt का पाथ खोजता है।"""
     possible_paths = [
         "/etc/secrets/cookies.txt",
+        "/opt/render/project/src/cookies.txt",
         "cookies.txt",
     ]
     for path in possible_paths:
@@ -33,8 +32,15 @@ def get_cookies_file() -> Optional[str]:
     return None
 
 
+def get_js_runtime() -> Optional[str]:
+    if shutil.which("deno"):
+        return "deno"
+    if shutil.which("node"):
+        return "node"
+    return None
+
+
 def download_and_upload(url: str) -> dict:
-    # 1. Cloudinary क्रेडेंशियल जाँचें
     if not all([
         os.getenv("CLOUDINARY_CLOUD_NAME"),
         os.getenv("CLOUDINARY_API_KEY"),
@@ -45,24 +51,33 @@ def download_and_upload(url: str) -> dict:
     temp_dir = tempfile.mkdtemp(prefix="short_")
 
     try:
-        # 2. yt-dlp विकल्प सेट करें
         ydl_opts = {
-            "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+            # सबसे लचीला फॉर्मेट: उपलब्ध बेस्ट वीडियो+ऑडियो को MP4 में मर्ज करेगा
+            "format": "bv*+ba/b",
             "outtmpl": os.path.join(temp_dir, "%(id)s.%(ext)s"),
             "merge_output_format": "mp4",
             "noplaylist": True,
             "restrictfilenames": True,
+            # YouTube क्लाइंट सेटिंग्स ताकि फॉर्मेट ब्लॉक न हों
+            "extractor_args": {
+                "youtube": {
+                    "player_client": ["android", "web"],
+                }
+            },
         }
 
+        # Render पर मौजूद Node.js या Deno को JS Runtime के रूप में जोड़ें
+        runtime = get_js_runtime()
+        if runtime:
+            ydl_opts["js_runtimes"] = {runtime: {}}
+
         # यदि cookies.txt उपलब्ध है, तो उसे temp_dir में कॉपी करके उपयोग करें
-        # (क्योंकि Render का /etc/secrets फ़ोल्डर read-only होता है)
         cookies_path = get_cookies_file()
         if cookies_path:
             temp_cookies = os.path.join(temp_dir, "cookies.txt")
             shutil.copyfile(cookies_path, temp_cookies)
             ydl_opts["cookiefile"] = temp_cookies
 
-        # 3. YouTube Short डाउनलोड करें
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
 
@@ -77,7 +92,6 @@ def download_and_upload(url: str) -> dict:
 
         video_path = str(files[0])
 
-        # 4. Cloudinary पर अपलोड करें
         upload_result = cloudinary.uploader.upload_large(
             video_path,
             resource_type="video",
@@ -95,23 +109,20 @@ def download_and_upload(url: str) -> dict:
         }
 
     finally:
-        # 5. सर्वर से टेम्परेरी फ़ाइलें साफ़ करें
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-# होम रूट: सर्वर, FFmpeg, Deno और Cookies की स्थिति जाँचने के लिए
 @app.get("/")
 def home():
     return {
         "status": "running",
         "message": "Shorts to Cloudinary API is live!",
         "ffmpeg_installed": shutil.which("ffmpeg") is not None,
-        "deno_installed": shutil.which("deno") is not None,
+        "js_runtime": get_js_runtime(),
         "cookies_loaded": get_cookies_file() is not None,
     }
 
 
-# डाउनलोड रूट: YouTube Shorts URL देने पर Cloudinary लिंक लौटाएगा
 @app.get("/download")
 async def download_short(url: str = Query(..., description="YouTube Shorts URL")):
     try:
