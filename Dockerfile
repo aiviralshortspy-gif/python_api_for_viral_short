@@ -9,7 +9,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     DENO_INSTALL="/root/.deno" \
     PATH="/root/.deno/bin:${PATH}"
 
-# System dependencies (ffmpeg, curl, unzip) और Deno इंस्टॉल करें
+# System dependencies (ffmpeg, curl, unzip) और Deno (/install.sh के साथ) इंस्टॉल करें
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     curl \
