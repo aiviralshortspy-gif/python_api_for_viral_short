@@ -1,25 +1,23 @@
 # Stage 1: Official bgutil PO Token server image से सर्वर और Node.js प्राप्त करें
 FROM brainicism/bgutil-ytdlp-pot-provider:latest AS pot-provider
 
-# Stage 2: Main FastAPI + yt-dlp application
+# Stage 2: Official Deno image से सीधे Deno बाइनरी प्राप्त करें
+FROM denoland/deno:bin AS deno-bin
+
+# Stage 3: Main FastAPI + yt-dlp application
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    DENO_INSTALL="/root/.deno" \
-    PATH="/root/.deno/bin:${PATH}"
+    PYTHONUNBUFFERED=1
 
-# System dependencies (ffmpeg, curl, unzip) और Deno (/install.sh के साथ) इंस्टॉल करें
+# केवल ffmpeg और ca-certificates इंस्टॉल करें
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
-    curl \
-    unzip \
     ca-certificates \
-    && curl -fsSL https://deno.land | sh \
-    && apt-get purge -y --auto-remove curl unzip \
     && rm -rf /var/lib/apt/lists/*
 
-# Stage 1 से Node.js बाइनरी और bgutil server कोड कॉपी करें
+# Deno, Node.js और bgutil server कोड को सीधे /usr/local/bin और /opt में कॉपी करें
+COPY --from=deno-bin /deno /usr/local/bin/deno
 COPY --from=pot-provider /usr/local/bin/node /usr/local/bin/node
 COPY --from=pot-provider /app /opt/bgutil-pot
 
