@@ -28,7 +28,8 @@ def get_cookies_file() -> Optional[str]:
         "cookies.txt",
     ]
     for path in possible_paths:
-        if os.path.exists(path):
+        # केवल तभी कुकीज़ लोड करें जब फ़ाइल मौजूद हो और खाली न हो
+        if os.path.exists(path) and os.path.getsize(path) > 0:
             return path
     return None
 
@@ -67,9 +68,12 @@ def download_and_upload(url: str) -> dict:
             "noplaylist": True,
             "restrictfilenames": True,
             "extractor_args": {
+                "youtube": {
+                    "player_client": ["mweb"],
+                },
                 "youtubepot-bgutilhttp": {
                     "base_url": ["http://127.0.0.1:4416"],
-                }
+                },
             },
         }
 
