@@ -10,6 +10,8 @@ cookies.txt
 *.mp4
 *.mkv
 *.webm
+*.part
+*.ytdl
 .git/
 .gitignore
 README.md

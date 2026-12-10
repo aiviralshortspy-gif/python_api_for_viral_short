@@ -1,5 +1,5 @@
-
-fastapi
-uvicorn[standard]
-cloudinary
-yt-dlp[default]
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+cloudinary>=1.41.0
+yt-dlp[default]>=2025.5.22
+bgutil-ytdlp-pot-provider>=1.3.2

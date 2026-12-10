@@ -14,15 +14,14 @@ venv/
 ENV/
 env/
 
-# Secrets & Environment Variables
+# Secrets & Cookies
 .env
-.env.local
-.env.*.local
+.env.*
 cookies.txt
 *.pem
 *.key
 
-# Temporary & Media Files
+# Temporary & Video Files
 *.mp4
 *.mkv
 *.webm
