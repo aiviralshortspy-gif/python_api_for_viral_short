@@ -1,6 +1,5 @@
+
 fastapi
 uvicorn[standard]
-python-multipart
 cloudinary
-httpx
 yt-dlp[default]

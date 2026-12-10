@@ -1,7 +1,13 @@
 
 .env
+.env.*
+!.env.example
+
 .venv/
 __pycache__/
 *.pyc
-temp/
+
+cookies.txt
 downloads/
+temp/
+*.log
