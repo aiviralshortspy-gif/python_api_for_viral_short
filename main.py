@@ -1,3 +1,4 @@
+import asyncio
 import os
 import shutil
 import socket
@@ -20,6 +21,9 @@ cloudinary.config(
     secure=True,
 )
 
+# 512MB RAM को क्रैश होने से बचाने के लिए एक समय में केवल 1 डाउनलोड की अनुमति दें
+download_lock = asyncio.Semaphore(1)
+
 
 def get_cookies_file() -> Optional[str]:
     possible_paths = [
@@ -28,7 +32,6 @@ def get_cookies_file() -> Optional[str]:
         "cookies.txt",
     ]
     for path in possible_paths:
-        # केवल तभी कुकीज़ लोड करें जब फ़ाइल मौजूद हो और खाली न हो
         if os.path.exists(path) and os.path.getsize(path) > 0:
             return path
     return None
@@ -67,9 +70,13 @@ def download_and_upload(url: str) -> dict:
             "merge_output_format": "mp4",
             "noplaylist": True,
             "restrictfilenames": True,
+            "socket_timeout": 25,
+            "retries": 2,
+            "fragment_retries": 2,
             "extractor_args": {
                 "youtube": {
-                    "player_client": ["mweb"],
+                    # 'tv' SABR से बचाता है और 'mweb' PO Token के साथ बैकअप देता है
+                    "player_client": ["tv", "mweb"],
                 },
                 "youtubepot-bgutilhttp": {
                     "base_url": ["http://127.0.0.1:4416"],
@@ -135,8 +142,15 @@ def home():
 
 @app.get("/download")
 async def download_short(url: str = Query(..., description="YouTube Shorts URL")):
-    try:
-        result = await run_in_threadpool(download_and_upload, url)
-        return result
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    if download_lock.locked():
+        raise HTTPException(
+            status_code=429,
+            detail="Another download is currently in progress. Please wait 5 seconds and retry.",
+        )
+
+    async with download_lock:
+        try:
+            result = await run_in_threadpool(download_and_upload, url)
+            return result
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=str(e))
