@@ -75,8 +75,7 @@ def download_and_upload(url: str) -> dict:
             "fragment_retries": 2,
             "extractor_args": {
                 "youtube": {
-                    # 'tv' SABR से बचाता है और 'mweb' PO Token के साथ बैकअप देता है
-                    "player_client": ["tv", "mweb"],
+                    "player_client": ["mweb"],
                 },
                 "youtubepot-bgutilhttp": {
                     "base_url": ["http://127.0.0.1:4416"],
