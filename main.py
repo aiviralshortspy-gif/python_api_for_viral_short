@@ -75,7 +75,7 @@ def download_and_upload(url: str) -> dict:
             "fragment_retries": 2,
             "extractor_args": {
                 "youtube": {
-                    "player_client": ["mweb"],
+                    "player_client": ["mweb", "web"],
                 },
                 "youtubepot-bgutilhttp": {
                     "base_url": ["http://127.0.0.1:4416"],
